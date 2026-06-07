@@ -1,0 +1,94 @@
+// Example: daemon-driven system-metrics bar using the pipe_sysbar widget.
+//
+// OVERVIEW
+// --------
+// This layout replaces the `{command_sysbar}` approach (which asks Zellij to
+// fork a process on every timer tick) with a `{pipe_sysbar}` widget that is
+// updated by an external daemon via a single `zellij pipe` call whenever the
+// metrics change.
+//
+// HOW TO USE
+// ----------
+// 1. Start your metrics daemon.  The daemon collects CPU, RAM, network, etc.
+//    and, when the values change, writes a pre-formatted string to zjstatus
+//    by running:
+//
+//      zellij pipe --name pipe_sysbar -- "CPU 23%  RAM 4.1G  ↑ 12Mb/s"
+//
+//    The --name flag MUST start with "pipe_" to activate the direct named-pipe
+//    path added in zjstatus.  The payload is stored verbatim — no "zjstatus::"
+//    prefix is required (and must NOT be present).
+//
+// 2. Load this layout in Zellij:
+//
+//      zellij -n path/to/pipe-sysbar.kdl
+//
+// MIGRATION FROM command_sysbar
+// ------------------------------
+// Old config:
+//
+//   format_right              "{command_sysbar}"
+//   command_sysbar_command    "/path/to/statusbar.sh"
+//   command_sysbar_format     "{stdout}"
+//   command_sysbar_interval   "1"
+//   command_sysbar_rendermode "dynamic"
+//
+// New config (this file):
+//
+//   format_right              "{pipe_sysbar} {datetime}"
+//   pipe_sysbar_format        "{output}"
+//   pipe_sysbar_rendermode    "dynamic"
+//
+// Changes needed in your script / daemon:
+//   - Remove the script entirely if it only printed metrics.
+//   - Move the metric collection into a long-running daemon.
+//   - Replace stdout output with:
+//       zellij pipe --name pipe_sysbar -- "<your formatted string>"
+//   - The daemon should call `zellij pipe` only when values change, not on
+//     every clock tick.  This means zero RunCommands events from zjstatus and
+//     no risk of file-descriptor exhaustion.
+//
+// LEGACY PROTOCOL COMPATIBILITY
+// ------------------------------
+// If you have other tooling that sends `zjstatus::pipe::pipe_sysbar::<content>`
+// that path continues to work unchanged.  The direct named-pipe path is
+// activated only when the pipe name starts with "pipe_" and the payload does
+// NOT start with "zjstatus::".
+
+layout {
+    pane split_direction="vertical" {
+        pane
+    }
+
+    pane size=1 borderless=true {
+        plugin location="file:target/wasm32-wasip1/debug/zjstatus.wasm" {
+            hide_frame_for_single_pane "true"
+
+            format_left   "{mode}#[fg=#89B4FA,bg=#181825,bold] {session}#[bg=#181825] {tabs}"
+            format_right  "{pipe_sysbar} {datetime}"
+            format_space  "#[bg=#181825]"
+
+            mode_normal          "#[bg=#89B4FA] "
+            mode_tmux            "#[bg=#ffc387] "
+            mode_default_to_mode "tmux"
+
+            tab_normal               "#[fg=#6C7086,bg=#181825] {index} {name} {fullscreen_indicator}{sync_indicator}{floating_indicator}"
+            tab_active               "#[fg=#9399B2,bg=#181825,bold,italic] {index} {name} {fullscreen_indicator}{sync_indicator}{floating_indicator}"
+            tab_fullscreen_indicator "□ "
+            tab_sync_indicator       "  "
+            tab_floating_indicator   "󰉈 "
+
+            // pipe_sysbar receives updates via:
+            //   zellij pipe --name pipe_sysbar -- "<metrics string>"
+            //
+            // rendermode "dynamic" allows the payload to contain inline
+            // zjstatus color/style markup such as "#[fg=#89B4FA]CPU 23%".
+            pipe_sysbar_format     "#[fg=#9399B2,bg=#181825] {output} "
+            pipe_sysbar_rendermode "dynamic"
+
+            datetime          "#[fg=#9399B2,bg=#181825] {format} "
+            datetime_format   "%A, %d %b %Y %H:%M"
+            datetime_timezone "America/New_York"
+        }
+    }
+}

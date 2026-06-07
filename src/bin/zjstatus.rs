@@ -109,6 +109,31 @@ impl ZellijPlugin for State {
     }
 
     fn pipe(&mut self, pipe_message: PipeMessage) -> bool {
+        // Direct named-pipe frontend path.
+        //
+        // If the pipe name starts with "pipe_" and the payload does NOT start
+        // with "zjstatus::" (which is the legacy line-protocol prefix), store
+        // the payload verbatim in `state.pipe_results` and trigger an
+        // immediate render.  This lets external daemons update a `{pipe_sysbar}`
+        // widget simply by running:
+        //
+        //   zellij pipe --name pipe_sysbar -- "CPU 42%"
+        //
+        // Payloads that begin with "zjstatus::" fall through to the existing
+        // `parse_protocol` handler so that legacy commands like
+        // `zjstatus::pipe::pipe_sysbar::hello`, `zjstatus::rerun::…`, and
+        // `zjstatus::notify::…` all continue to work unchanged.
+        if pipe_message.name.starts_with("pipe_") {
+            if let Some(ref payload) = pipe_message.payload {
+                if !payload.starts_with("zjstatus::") {
+                    self.state
+                        .pipe_results
+                        .insert(pipe_message.name.clone(), payload.clone());
+                    return true;
+                }
+            }
+        }
+
         let mut should_render = false;
 
         match pipe_message.source {

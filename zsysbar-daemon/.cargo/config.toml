@@ -1,0 +1,6 @@
+# The repo-root .cargo/config.toml pins `target = "wasm32-wasip1"` for the
+# zjstatus WASM plugin. Cargo merges config walking up the tree, so without
+# this override a plain `cargo build` here would inherit the wasm target and
+# fail — zsysbar-daemon is a NATIVE macOS binary. This deeper config wins.
+[build]
+target = "aarch64-apple-darwin"

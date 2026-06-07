@@ -1,6 +1,7 @@
 use kdl::{KdlDocument, KdlError};
 use lazy_static::lazy_static;
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     fs::{File, remove_file},
     ops::Sub,
@@ -17,6 +18,13 @@ use crate::render::{FormattedPart, formatted_parts_from_string_cached};
 use crate::{config::ZellijState, widgets::widget::Widget};
 
 pub const TIMESTAMP_FORMAT: &str = "%s";
+
+/// Maximum multiplier of the command interval before an in-flight entry is
+/// considered stale and forcibly cleared so the command can retry.
+const IN_FLIGHT_TTL_MULTIPLIER: i64 = 5;
+
+/// Minimum in-flight TTL in seconds regardless of the configured interval.
+const IN_FLIGHT_TTL_MIN_SECS: i64 = 30;
 
 lazy_static! {
     static ref COMMAND_REGEX: Regex = Regex::new("_[a-zA-Z0-9]+$").unwrap();
@@ -52,6 +60,14 @@ pub struct CommandResult {
 pub struct CommandWidget {
     config: BTreeMap<String, CommandConfig>,
     zj_conf: BTreeMap<String, String>,
+    /// Per-command in-flight timestamps.  Keyed by the command name (e.g.
+    /// `"command_sysbar"`).  Contains the `Local::now()` value that was
+    /// stamped into `context["timestamp"]` when the spawn was issued.
+    ///
+    /// `RefCell` is used instead of `Mutex` because zjstatus runs as a
+    /// single-threaded WASM plugin; interior mutability through `RefCell`
+    /// is safe here and avoids unnecessary overhead.
+    in_flight: RefCell<BTreeMap<String, DateTime<Local>>>,
 }
 
 impl CommandWidget {
@@ -59,6 +75,7 @@ impl CommandWidget {
         Self {
             config: parse_config(config),
             zj_conf: config.clone(),
+            in_flight: RefCell::new(BTreeMap::new()),
         }
     }
 }
@@ -72,7 +89,7 @@ impl Widget for CommandWidget {
             }
         };
 
-        run_command_if_needed(command_config.clone(), name, state);
+        run_command_if_needed(command_config.clone(), name, state, &self.in_flight);
 
         let command_result = match state.command_results.get(name) {
             Some(cr) => cr,
@@ -172,14 +189,62 @@ fn render_dynamic_formatted_content(content: &str, config: &BTreeMap<String, Str
         .join("")
 }
 
-#[tracing::instrument(skip(command_config, state))]
-fn run_command_if_needed(command_config: CommandConfig, name: &str, state: &ZellijState) -> bool {
+#[tracing::instrument(skip(command_config, state, in_flight))]
+fn run_command_if_needed(
+    command_config: CommandConfig,
+    name: &str,
+    state: &ZellijState,
+    in_flight: &RefCell<BTreeMap<String, DateTime<Local>>>,
+) -> bool {
     let got_result = state.command_results.contains_key(name);
     if got_result && command_config.interval == 0 {
         return false;
     }
 
     let ts = Local::now();
+
+    // --- In-flight guard ---
+    // Compute the TTL: max(interval * multiplier, minimum floor).
+    let ttl_secs = std::cmp::max(
+        command_config.interval * IN_FLIGHT_TTL_MULTIPLIER,
+        IN_FLIGHT_TTL_MIN_SECS,
+    );
+
+    {
+        let mut map = in_flight.borrow_mut();
+        if let Some(&in_flight_since) = map.get(name) {
+            // Check whether the result for this spawn has already arrived.
+            // The spawn stamps context["timestamp"] with the same value that
+            // we record in the in-flight map, so equality means the result
+            // for exactly this spawn is present.
+            let result_arrived = state
+                .command_results
+                .get(name)
+                .and_then(|r| r.context.get("timestamp"))
+                .and_then(|ts_str| DateTime::parse_from_str(ts_str, TIMESTAMP_FORMAT).ok())
+                .map(|result_ts| result_ts.timestamp() >= in_flight_since.timestamp())
+                .unwrap_or(false);
+
+            if result_arrived {
+                // Result is in; clear the guard and fall through to the
+                // normal interval check below.
+                map.remove(name);
+            } else if ts.timestamp() - in_flight_since.timestamp() < ttl_secs {
+                // Still waiting; suppress duplicate spawn.
+                tracing::debug!(
+                    "command {name} is in-flight since {in_flight_since}; skipping spawn"
+                );
+                return false;
+            } else {
+                // TTL exceeded — Zellij likely dropped the result event.
+                // Clear the stale entry so the command can retry.
+                tracing::debug!("command {name} in-flight TTL exceeded; clearing stale entry");
+                map.remove(name);
+            }
+        }
+    }
+    // --- End in-flight guard ---
+
     let last_run = get_timestamp_from_event_or_default(name, state, command_config.interval);
 
     if ts.timestamp() - last_run.timestamp() >= command_config.interval {
@@ -189,6 +254,10 @@ fn run_command_if_needed(command_config: CommandConfig, name: &str, state: &Zell
             "timestamp".to_owned(),
             ts.format(TIMESTAMP_FORMAT).to_string(),
         );
+
+        // Record the in-flight timestamp BEFORE issuing the spawn so that
+        // any concurrent render tick is suppressed immediately.
+        in_flight.borrow_mut().insert(name.to_owned(), ts);
 
         #[allow(unused_variables)]
         let command = commandline_parser(&command_config.command);
@@ -435,6 +504,23 @@ mod test {
     use super::*;
     use rstest::rstest;
 
+    fn make_config(interval: i64) -> CommandConfig {
+        CommandConfig {
+            command: "echo test".to_owned(),
+            format: Vec::new(),
+            env: None,
+            cwd: None,
+            interval,
+            render_mode: RenderMode::Static,
+            click_action: "".to_owned(),
+            hide_on_empty_stdout: false,
+        }
+    }
+
+    fn empty_in_flight() -> RefCell<BTreeMap<String, DateTime<Local>>> {
+        RefCell::new(BTreeMap::new())
+    }
+
     #[test]
     pub fn test_commandline_parser() {
         let input = "pwd";
@@ -493,20 +579,129 @@ mod test {
         #[case] state: &ZellijState,
         #[case] expected: bool,
     ) {
-        let res = run_command_if_needed(
-            CommandConfig {
-                command: "echo test".to_owned(),
-                format: Vec::new(),
-                env: None,
-                cwd: None,
-                interval,
-                render_mode: RenderMode::Static,
-                click_action: "".to_owned(),
-                hide_on_empty_stdout: false,
-            },
-            "test",
-            state,
-        );
+        // The `lock()` helper creates a tmp file keyed on plugin_uuid + name.
+        // ZellijState::default() has an empty plugin_uuid, producing the path
+        // "/tmp/.test.lock".  Remove any stale file so the first-run lock
+        // path works deterministically across repeated test invocations.
+        let lock_path = format!("/tmp/.{}.lock", "test");
+        let _ = remove_file(&lock_path);
+
+        let in_flight = empty_in_flight();
+        let res = run_command_if_needed(make_config(interval), "test", state, &in_flight);
         assert_eq!(res, expected);
+
+        // Clean up lock file created during test.
+        let _ = remove_file(&lock_path);
+    }
+
+    /// First call with no in-flight state and an expired timestamp → spawns (true).
+    /// Second call immediately after (in-flight entry now set, no result yet) → suppressed (false).
+    #[test]
+    pub fn test_in_flight_guard_suppresses_duplicate() {
+        let state = ZellijState {
+            command_results: BTreeMap::from([(
+                "test".to_owned(),
+                CommandResult {
+                    context: BTreeMap::from([(
+                        "timestamp".to_owned(),
+                        "0".to_owned(), // epoch → interval definitely exceeded
+                    )]),
+                    ..CommandResult::default()
+                },
+            )]),
+            ..ZellijState::default()
+        };
+
+        let in_flight = empty_in_flight();
+
+        // First call — interval exceeded, no in-flight entry → should spawn.
+        let first = run_command_if_needed(make_config(1), "test", &state, &in_flight);
+        assert!(first, "expected first call to indicate spawn");
+
+        // In-flight map now has an entry.  The state still carries the OLD
+        // result (epoch timestamp), so result_arrived = false.
+        // Second call → should be suppressed.
+        let second = run_command_if_needed(make_config(1), "test", &state, &in_flight);
+        assert!(!second, "expected second call to be suppressed (in-flight)");
+    }
+
+    /// When the result arrives (context timestamp >= in-flight timestamp),
+    /// the guard is cleared and the normal interval check takes over.
+    #[test]
+    pub fn test_in_flight_guard_clears_on_result_arrival() {
+        let in_flight = empty_in_flight();
+
+        // Simulate a previous spawn at epoch 0.
+        let spawn_ts = DateTime::parse_from_str("0", TIMESTAMP_FORMAT)
+            .unwrap()
+            .into();
+        in_flight.borrow_mut().insert("test".to_owned(), spawn_ts);
+
+        // The "arrived" result has timestamp == spawn timestamp (epoch 0).
+        // interval=1 and the result is old (epoch 0), so the interval check
+        // will also pass → expect spawn = true.
+        let state_with_result = ZellijState {
+            command_results: BTreeMap::from([(
+                "test".to_owned(),
+                CommandResult {
+                    context: BTreeMap::from([("timestamp".to_owned(), "0".to_owned())]),
+                    ..CommandResult::default()
+                },
+            )]),
+            ..ZellijState::default()
+        };
+
+        let res = run_command_if_needed(make_config(1), "test", &state_with_result, &in_flight);
+        assert!(
+            res,
+            "expected spawn after result arrives and interval exceeded"
+        );
+    }
+
+    /// interval=0 run-once: first call spawns, second call (with a result) returns false.
+    #[test]
+    pub fn test_run_once_returns_false_after_result() {
+        let in_flight = empty_in_flight();
+        let state_no_result = ZellijState::default();
+
+        let first = run_command_if_needed(make_config(0), "test", &state_no_result, &in_flight);
+        assert!(first, "run-once: first call should spawn");
+
+        // Simulate result arrival so interval==0 short-circuit fires.
+        let state_with_result = ZellijState {
+            command_results: BTreeMap::from([("test".to_owned(), CommandResult::default())]),
+            ..ZellijState::default()
+        };
+        let second = run_command_if_needed(make_config(0), "test", &state_with_result, &in_flight);
+        assert!(!second, "run-once: second call should not spawn");
+    }
+
+    /// TTL fallback: an in-flight entry older than the TTL is cleared,
+    /// allowing a retry if the interval has also expired.
+    #[test]
+    pub fn test_in_flight_ttl_allows_retry() {
+        let in_flight = empty_in_flight();
+
+        // Stamp an in-flight entry from 2 days ago — well beyond any TTL.
+        let stale_ts = Sub::<Duration>::sub(Local::now(), Duration::try_days(2).unwrap());
+        in_flight.borrow_mut().insert("test".to_owned(), stale_ts);
+
+        // The state has an old result (epoch 0) so the interval check passes.
+        let state = ZellijState {
+            command_results: BTreeMap::from([(
+                "test".to_owned(),
+                CommandResult {
+                    context: BTreeMap::from([("timestamp".to_owned(), "0".to_owned())]),
+                    ..CommandResult::default()
+                },
+            )]),
+            ..ZellijState::default()
+        };
+
+        let res = run_command_if_needed(make_config(1), "test", &state, &in_flight);
+        assert!(
+            res,
+            "TTL-expired in-flight entry should be cleared and command retried"
+        );
     }
 }

@@ -1,0 +1,40 @@
+[package]
+name = "zsysbar-daemon"
+version = "0.1.0"
+edition = "2021"
+description = "Native macOS daemon that samples system metrics and publishes them to a Zellij zjstatus plugin via `zellij pipe`"
+authors = ["abhishek"]
+
+# IMPORTANT: this crate is intentionally NOT a workspace member of the parent
+# zjstatus repo. That repo's Cargo.toml, rust-toolchain.toml, and
+# .cargo/config.toml all pin wasm32-wasip1. This crate must build as a native
+# macOS binary. Keep it self-contained — build with `cargo build` from this
+# directory, not from the repo root.
+
+[[bin]]
+name = "zsysbar-daemon"
+path = "src/main.rs"
+
+[dependencies]
+# Metric collection
+sysinfo = "0.35"
+starship-battery = "0.10"
+
+# Daemon plumbing
+anyhow = "1.0"
+log = "0.4"
+env_logger = "0.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+signal-hook = "0.3"
+libc = "0.2"
+
+# Time
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[dev-dependencies]
+# No extra dev deps needed — formatter/math tests are unit tests in the modules
+
+[profile.release]
+opt-level = 3
+strip = true
